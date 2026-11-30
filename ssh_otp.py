@@ -158,23 +158,32 @@ class Console:
     def on_terminal_opened(self):
         pass
 
+    def on_connection_error(self, phase, error):
+        self.events.put(('output', f'\n连接结束：{error}\n'))
+
     def run(self):
         sock = None
+        phase = 'tcp'
         try:
             if self.stop.is_set():
                 return
             self.events.put(('status', '正在连接 SSH…'))
             sock = socket.create_connection((self.args.host, self.args.port), timeout=15)
+            phase = 'handshake'
             transport = paramiko.Transport(sock)
             self.transport = transport
             if self.stop.is_set():
                 return
             transport.start_client(timeout=20)
-            self.verify_host_key(transport.get_remote_server_key())
+            server_key = transport.get_remote_server_key()
+            phase = 'host_key'
+            self.verify_host_key(server_key)
             self.events.put(('output', '主机公钥指纹已验证。\n'))
+            phase = 'authentication'
             self.authenticate(transport)
             if self.stop.is_set():
                 return
+            phase = 'open_shell'
             transport.set_keepalive(20)
             channel = transport.open_session(timeout=20)
             cols, rows = self.terminal_dimensions
@@ -184,6 +193,7 @@ class Console:
             if self.stop.is_set():
                 return
             self.on_terminal_opened()
+            phase = 'terminal'
             self.auth_stage = self.adapter.initial_stage
             self.events.put(('status', 'SSH 已连接，等待堡垒机 / 目标主机'))
             tail = ''
@@ -247,8 +257,12 @@ class Console:
                         # Require a new remote prompt before any further keepalive.
                         tail = ''
                 time.sleep(.05)
+            if not self.stop.is_set():
+                error = transport.get_exception()
+                self.on_connection_error(phase, error or EOFError('远端已关闭 SSH 通道，未提供关闭原因'))
         except Exception as error:
-            self.events.put(('output', f'\n连接结束：{error}\n'))
+            if not self.stop.is_set():
+                self.on_connection_error(phase, error)
         finally:
             self.disconnect()
             if sock:

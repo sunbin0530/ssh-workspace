@@ -103,6 +103,48 @@ class UniversalTests(unittest.TestCase):
         self.assertIsNone(console.controller)
         self.assertEqual(console.jobs.read(key)['status'], 'disconnected_outcome_unknown')
 
+    def test_connection_failure_is_reported_in_session_status(self):
+        manager = Manager.__new__(Manager)
+        manager.lock = threading.RLock()
+        console = SessionConsole.__new__(SessionConsole)
+        console.profile = DEFAULT
+        console.args = SimpleNamespace(host=DEFAULT.host, port=DEFAULT.port)
+        console.events = queue.Queue()
+        console.secrets = ['test-password']
+        console.stop = threading.Event()
+        console.transport = console.channel = None
+        console.auth_stage = 'connecting'
+        console.connection_attempt = 1
+        console.connection_error = None
+        console.target_ready = False
+        console.control_revision = 0
+        console.controller = None
+        console.verified_host = None
+        console.verification_job = None
+        console.prompt_lock = threading.Lock()
+        console.browser_prompt = None
+        console.human_active = False
+        console.shell_keepalive = True
+        console.bastion = BastionView()
+        console.jobs = Jobs()
+        console.navigation_pending = False
+        console.navigation = None
+        console.closed = False
+        manager.sessions = {'failed': console}
+        console.manager = manager
+        with patch('ssh_otp.socket.create_connection', side_effect=ConnectionRefusedError('refused: test-password')):
+            console.run()
+        app, token = make_app(manager, 19326)
+        with TestClient(app, base_url='http://127.0.0.1:19326',
+                        headers={'Authorization': 'Bearer ' + token}) as client:
+            response = client.get('/api/sessions')
+        self.assertEqual(response.status_code, 200)
+        session = response.json()[0]
+        self.assertEqual(session['stage'], 'disconnected')
+        self.assertEqual(session['connection_error'], {
+            'phase': 'tcp', 'type': 'ConnectionRefusedError', 'detail': 'refused: [REDACTED]',
+        })
+
     def test_reconnect_reuses_session_and_preserves_history_without_replaying_work(self):
         manager = Manager.__new__(Manager)
         manager.lock = threading.RLock()

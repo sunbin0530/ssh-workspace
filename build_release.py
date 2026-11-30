@@ -5,7 +5,7 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parent
 RUNTIME = (
-    'adapters.py', 'bastion_state.py', 'command_policy.py', 'dialog_layout.py',
+    'adapters.py', 'bastion_state.py', 'command_policy.py',
     'job_state.py', 'mcp_server.py', 'profiles.py', 'redaction.py', 'register_mcp.py',
     'requirements.txt', 'requirements.lock', 'ssh_otp.py', 'terminal_buffer.py', 'terminal_web.py',
     'universal_server.py', 'README.md', 'SECURITY.md', 'AUDIT.md', 'LICENSE', 'SKILL.md',

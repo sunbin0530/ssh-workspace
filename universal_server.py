@@ -23,6 +23,7 @@ from profiles import ProfileStore
 from ssh_otp import Console, fingerprint, send_terminal_line
 from terminal_buffer import TerminalBuffer
 from redaction import redact
+import transfer
 
 
 HOST_VERIFICATION_COMMAND = 'hostname && hostname -I'
@@ -44,6 +45,7 @@ class SessionConsole(AgentConsole):
         self.terminal = TerminalBuffer()
         self.terminal_dimensions = (140, 40)
         self.connection_attempt = 1
+        self.connection_error = None
         self.previous_results = {}
         self.target_hint = None
         self.verified_host = None
@@ -51,6 +53,7 @@ class SessionConsole(AgentConsole):
         self.shell_keepalive = True
         self.control_revision = 0
         self.controller = None
+        self.transfer = None
         self.prompt_lock = threading.Lock()
         self.browser_prompt = None
         args = SimpleNamespace(host=profile.host, port=profile.port, user=profile.username,
@@ -152,6 +155,18 @@ class SessionConsole(AgentConsole):
 
     def confirm_target(self, revision=None):
         if revision is None:
+            # Tk button callback: no argument is passed, so take the live revision
+            # and re-enter through the queue. Handling the body inline would hit
+            # the revision guard below and silently do nothing.
+            if self.auth_stage != 'shell' or not self.channel or self.channel.closed:
+                self.notify('尚未进入 Shell，请先完成 OTP 和资产选择')
+                return
+            with self.manager.lock:
+                revision = self.control_revision
+            try:
+                self.queue_target_confirmation(revision)
+            except ValueError as error:
+                self.notify(str(error))
             return
         with self.manager.lock:
             if not self.can_confirm_target(revision):
@@ -176,6 +191,7 @@ class SessionConsole(AgentConsole):
             self.verification_job = None
             self.control_revision += 1
             self.target_ready = True
+            self.notify('目标 Shell 已由用户确认，等待 Agent 命令')
 
     def verify_host_key(self, key):
         actual = fingerprint(key)
@@ -205,6 +221,13 @@ class SessionConsole(AgentConsole):
         transport.auth_publickey(self.profile.username, key)
         if not transport.is_authenticated():
             raise RuntimeError('Private-key authentication was not completed')
+
+    def on_connection_error(self, phase, error):
+        detail = redact(str(error), self.secrets)
+        detail = ' '.join(detail.split())
+        detail = ''.join(char for char in detail if char.isprintable())[:600]
+        self.connection_error = {'phase': phase, 'type': type(error).__name__, 'detail': detail}
+        super().on_connection_error(phase, detail or type(error).__name__)
 
     def on_terminal_data(self, data):
         self.terminal.append(data)
@@ -541,9 +564,11 @@ class Manager:
                 'host': console.profile.host, 'username': console.profile.username,
                 'connected': bool(console.transport and console.transport.is_authenticated() and not console.stop.is_set()),
                 'stage': console.auth_stage, 'target_confirmed': confirmed, 'verified_host': verified_host,
+                'connection_error': console.connection_error if console.auth_stage == 'disconnected' else None,
                 **({'target_revision': console.control_revision} if browser else {}),
                 'verification_command': HOST_VERIFICATION_COMMAND if confirmed and not verified_host else None,
                 'shell_keepalive': console.shell_keepalive,
+                'transfer': (getattr(console, 'transfer', None) or {}).get('remote_path'),
                 'human_active': console.human_active, 'asset_menu_shared': console.bastion.shared,
                 'active_job_id': console.jobs.active, 'navigation': console.navigation, 'window_closed': console.closed}
 
@@ -555,6 +580,8 @@ def build_server(manager):
             'Use ssh_sessions to discover session IDs. After the user confirms the target Shell, '
             'call ssh_verify_host and then ssh_result before other remote commands. '
             'For remote Linux commands use ssh_submit with a single-line command argument, not data. '
+            'When content cannot fit one command line, call ssh_upload to copy a local file '
+            'through the same channel; it verifies the remote checksum before returning. '
             'Do not run those commands in the local PowerShell or Bash. '
             'Inspect script effects yourself and use deletion_summary for concrete deletion operations. '
             'Poll ssh_result; queued does not mean an approval prompt is ready. '
@@ -604,6 +631,8 @@ def build_server(manager):
             console = manager.get(session_id)
             if console.profile.adapter == 'company-bastion' and console.auth_stage == 'submitted':
                 raise ValueError('The target Shell is no longer active. Select the target from the bastion menu, then confirm and verify the host again.')
+            if getattr(console, 'transfer', None):
+                raise ValueError('A file upload is in progress; read its result before sending commands')
             if console.human_active or not console.target_ready or console.stop.is_set() or console.navigation_pending:
                 raise ValueError('User must release human control and confirm the target Shell locally')
             verifying = console.verified_host is None
@@ -628,6 +657,42 @@ def build_server(manager):
     def ssh_submit(command: str, session_id: str | None = None, deletion_summary: str | None = None) -> dict:
         """Queue a single-line remote command via command, not data. Agent must inspect scripts and indirect effects first. If they delete resources or data, supply deletion_summary describing targets and impact to request approval. Do not request approval merely for shell substitution or script execution. Explicit deletion is also detected locally. Poll ssh_result until done; direct the user to SSH Workspace only when approval.ready is true."""
         return submit_remote_command(command, session_id, deletion_summary)
+
+    @server.tool()
+    def ssh_upload(local_path: str, remote_path: str, session_id: str | None = None) -> dict:
+        """Upload one local file into the confirmed remote Shell over the existing SSH channel.
+
+        Use this when content cannot travel through ssh_submit's single-line command
+        argument, for example a skill directory, script or tarball. Bytes travel as
+        base64 through the PTY, so the parent directory of remote_path must already
+        exist and an interrupted upload leaves a partial file that must be re-sent.
+        The Agent reads local_path itself, so only send files the user agreed to
+        transfer. Verify the host with ssh_verify_host first.
+        """
+        with manager.lock:
+            console = manager.get(session_id)
+            key = next(key for key, value in manager.sessions.items() if value is console)
+            if console.human_active or not console.target_ready or console.stop.is_set() or console.navigation_pending:
+                raise ValueError('User must release human control and confirm the target Shell locally')
+            if not console.verified_host:
+                raise ValueError('Verify the current host with ssh_verify_host before uploading')
+            if console.jobs.active:
+                raise ValueError('Another command is in progress; read its result first')
+            if console.transfer:
+                raise ValueError('Another upload is in progress')
+            file = transfer.check_local(local_path)
+            try:
+                data = file.read_bytes()
+            except OSError:
+                raise ValueError('local_path could not be read') from None
+            console.transfer = {'local_path': str(file), 'remote_path': remote_path}
+        try:
+            result = transfer.upload(console, data, remote_path)
+        finally:
+            with manager.lock:
+                console.transfer = None
+        manager.mark_session_used(console)
+        return {'session_id': key, 'local_path': str(file), 'remote_path': remote_path, **result}
 
     @server.tool()
     def ssh_result(job_id: str, session_id: str | None = None) -> dict:

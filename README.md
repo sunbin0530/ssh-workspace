@@ -42,6 +42,7 @@ MCP 由客户端启动。调用 `ssh_connect`，首次打开网页后点「新�
 1. `ssh_sessions` 发现会话，`ssh_status` 检查状态。
 2. 交还后先调用 `ssh_verify_host`，再读取 `ssh_result`，核对主机名和 IP。Kubernetes 任务另外检查当前 context。
 3. 用 `ssh_submit` 的 `command` 参数提交单行命令。Agent 判断脚本会删除数据时，提供描述目标和影响的 `deletion_summary`。
+   单行命令装不下的内容（脚本、skill 目录、压缩包）改用 `ssh_upload`：它在本地读取文件，经同一条 SSH 通道以 base64 分块写入远端，返回前用远端 `md5sum` 比对。`remote_path` 的父目录必须已存在，上传期间拒绝新命令，中断会留下不完整文件需要重传。
 4. 普通命令直接执行。明确删除或 Agent 标记的删除需要在网页的「待审批命令」中确认。只有 `approval.ready` 为真才表示提示已就绪。
 5. 每条任务都读取结果。人工接管、目标变化或断开使旧审批和待执行任务失效。结果未知的命令由用户核实后再继续。
 

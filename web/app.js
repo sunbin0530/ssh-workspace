@@ -13,6 +13,16 @@ const stageLabels = {
   connecting:'正在连接 SSH', ssh_authenticating:'SSH 认证中', disconnected:'已断开',
   menu:'请在终端完成堡垒机认证', submitted:'堡垒机资产菜单', shell:'已进入 Shell',
 };
+const connectionPhases = {
+  tcp:'网络连接失败', handshake:'SSH 握手失败', host_key:'SSH 主机指纹校验未完成',
+  authentication:'SSH 认证失败', open_shell:'无法打开远端终端', terminal:'远端终端已断开',
+};
+function renderConnectionError(error) {
+  const alert = $('connection-error');
+  const text = error ? [connectionPhases[error.phase], error.type, error.detail].filter(Boolean).join(' · ') : '';
+  if (alert.textContent !== text) alert.textContent = text;
+  alert.hidden = !text;
+}
 const term = new Terminal({cursorBlink:true, fontFamily:'Consolas, monospace', fontSize:14, scrollback:5000, theme:{background:'#10131b'}});
 const fit = new FitAddon.FitAddon(); term.loadAddon(fit); term.open($('terminal')); fit.fit();
 function notice(text) {
@@ -45,6 +55,7 @@ function selectSession(id, attempt = sessions.find(session => session.session_id
       [WebSocket.CONNECTING, WebSocket.OPEN].includes(socket?.readyState)) return;
   if (activePrompt) clearPrompt();
   current = id;
+  renderConnectionError(null);
   if (id) sessionStorage.setItem('ssh-ui-session', id);
   else sessionStorage.removeItem('ssh-ui-session');
   term.options.disableStdin = true;
@@ -131,7 +142,7 @@ async function refresh() {
     } else if (previousStage === 'submitted' && selected?.stage === 'shell') {
       notice('已进入目标 Shell，操作完成后点击「交还 Agent」。');
     } else if (previousStage && previousStage !== 'disconnected' && selected?.stage === 'disconnected') {
-      notice('SSH 已断开，终端历史仅供查看。点击「重新连接」可在此会话重新登录。');
+      notice(selected.connection_error ? '' : 'SSH 已断开，终端历史仅供查看。点击「重新连接」可在此会话重新登录。');
     }
   } catch (error) {
     if (id < appliedRefresh) return;
@@ -171,14 +182,15 @@ function renderSessions(pending = []) {
       nav.append(row);
     }
     const session=sessions.find(s=>s.session_id===current);
+    renderConnectionError(online && session?.stage === 'disconnected' ? session.connection_error : null);
     $('title').textContent=session ? `${session.username}@${session.host}` : '请选择连接配置';
-    const targetStatus = session?.human_active ? '人工操作中'
+    const targetStatus = session?.stage === 'disconnected' ? '' : session?.human_active ? '人工操作中'
       : session?.verified_host
       ? `当前主机 ${session.verified_host.hostname} (${session.verified_host.addresses.join(', ')})`
       : session?.target_confirmed ? 'Agent 已接管 · 等待核对主机'
       : session?.stage === 'shell' ? '等待完成交接' : '等待进入目标主机';
     $('status').textContent = online
-      ? (session ? `${session.session_id} · ${sessionStage(session)} · ${targetStatus}` : '尚未连接')
+      ? (session ? `${session.session_id} · ${sessionStage(session)}${targetStatus ? ' · ' + targetStatus : ''}` : '尚未连接')
       : {closing:'连接器正在退出', closed:'连接器已退出', offline:'连接器不可达 · 会话状态待确认'}[connectorState];
     for (const control of ['profiles', 'edit', 'new', 'quit']) $(control).disabled = !online;
     $('connect').disabled = !online || connecting;
@@ -290,7 +302,7 @@ async function connect(path, body) {
     if (connectorState !== 'online') return;
     appliedRefresh = ++refreshId;
     selectSession(result.session_id, result.connection_attempt);
-    notice('请在此页面完成登录。');
+    notice('');
   } catch(error) { notice(error.message); }
   finally {
     connecting = false;
