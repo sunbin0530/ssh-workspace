@@ -1,3 +1,5 @@
+import threading
+import time
 import unittest
 from job_state import Jobs
 
@@ -48,6 +50,72 @@ class JobTests(unittest.TestCase):
         self.assertEqual(jobs.read(key)['status'], 'disconnected_outcome_unknown')
         with self.assertRaises(ValueError):
             jobs.submit('example')
+
+    def test_interrupt_flushes_partial_output_and_frees_the_slot(self):
+        jobs = Jobs()
+        key = jobs.submit('cat')
+        jobs.approve(key, True)
+        jobs.feed('\nSSHOTP_' + key + '_BEGIN\nwaiting\n')
+        self.assertEqual(jobs.read(key)['status'], 'running')
+        self.assertEqual(jobs.interrupt(reason='blocked on input'), key)
+        result = jobs.read(key)
+        self.assertEqual(result['status'], 'interrupted')
+        self.assertEqual(result['interrupt_reason'], 'blocked on input')
+        self.assertEqual(result['output'], 'waiting\n')
+        self.assertIsNone(jobs.active)
+        self.assertIsNotNone(jobs.submit('pwd'))
+
+    def test_wait_for_returns_at_once_when_output_already_settled(self):
+        jobs = Jobs()
+        key = jobs.submit('pwd')
+        jobs.approve(key, True)
+        jobs.feed('\nSSHOTP_' + key + '_BEGIN\n/root\nSSHOTP_' + key + '_END:0\n')
+        started = time.monotonic()
+        self.assertTrue(jobs.wait_for(key, 5))
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertEqual(jobs.read(key)['output'], '/root')
+
+    def test_wait_for_honours_its_deadline_and_keeps_partial_output(self):
+        jobs = Jobs()
+        key = jobs.submit('cat')
+        jobs.approve(key, True)
+        jobs.feed('\nSSHOTP_' + key + '_BEGIN\nwaiting\n')
+        started = time.monotonic()
+        self.assertFalse(jobs.wait_for(key, 0.2))
+        self.assertGreaterEqual(time.monotonic() - started, 0.19)
+        self.assertEqual(jobs.read(key)['status'], 'running')
+        # read() holds back the unfinished line while running, so the trailing newline is gone.
+        self.assertEqual(jobs.read(key)['output'], 'waiting')
+
+    def test_wait_for_wakes_as_soon_as_the_reader_finishes(self):
+        jobs = Jobs()
+        key = jobs.submit('sleep 1')
+        jobs.approve(key, True)
+        jobs.feed('\nSSHOTP_' + key + '_BEGIN\n')
+
+        def finish():
+            time.sleep(0.2)
+            jobs.feed('done\nSSHOTP_' + key + '_END:0\n')
+
+        threading.Thread(target=finish, daemon=True).start()
+        started = time.monotonic()
+        self.assertTrue(jobs.wait_for(key, 5))
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(jobs.read(key)['output'], 'done')
+
+    def test_wait_for_wakes_when_the_job_needs_approval(self):
+        jobs = Jobs()
+        key = jobs.submit('./cleanup.sh', '删除 /tmp 下的过期报告')
+
+        def ask():
+            time.sleep(0.2)
+            self.assertTrue(jobs.mark_awaiting(key))
+
+        threading.Thread(target=ask, daemon=True).start()
+        started = time.monotonic()
+        self.assertTrue(jobs.wait_for(key, 5))
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(jobs.read(key)['status'], 'awaiting_user_confirmation')
 
     def test_rejects_multiline_and_terminal_controls(self):
         for text in ('', 'echo a\necho b', 'abc\x03'):

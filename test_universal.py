@@ -208,6 +208,39 @@ class UniversalTests(unittest.TestCase):
         buffer.append(b'9')
         self.assertEqual(buffer.since(cursor), (9, b'9', False))
 
+    def test_interrupt_sends_ctrl_c_and_releases_the_job(self):
+        console = SessionConsole.__new__(SessionConsole)
+        console.manager = SimpleNamespace(lock=threading.RLock())
+        console.send_lock = threading.Lock()
+        console.stop = threading.Event()
+        console.human_active = False
+        console.jobs = Jobs()
+        sent = []
+        console.channel = SimpleNamespace(closed=False, sendall=sent.append)
+        key = console.jobs.submit('cat')
+        console.jobs.approve(key, True)
+        result = console.interrupt_job('blocked on input')
+        self.assertEqual(sent, [b'\x03'])
+        self.assertEqual(result, {'job_id': key, 'status': 'interrupted', 'sent_ctrl_c': True})
+        self.assertIsNone(console.jobs.active)
+
+    def test_stdin_accepts_only_confirmation_tokens(self):
+        console = SessionConsole.__new__(SessionConsole)
+        console.manager = SimpleNamespace(lock=threading.RLock())
+        console.send_lock = threading.Lock()
+        console.stop = threading.Event()
+        console.human_active = False
+        console.jobs = Jobs()
+        sent = []
+        console.channel = SimpleNamespace(closed=False, sendall=sent.append)
+        for answer, expected in (('Y', b'y\r'), ('yes', b'yes\r'), ('', b'\r')):
+            console.send_stdin_answer(answer)
+            self.assertEqual(sent[-1], expected)
+        for bad in ('rm -rf /', 'y; id', 'secret'):
+            with self.assertRaises(ValueError):
+                console.send_stdin_answer(bad)
+        self.assertEqual(len(sent), 3)
+
     def test_resize_before_ssh_terminal_opens_is_applied_after_open(self):
         console = SessionConsole.__new__(SessionConsole)
         console.secrets = []

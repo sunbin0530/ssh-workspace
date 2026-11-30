@@ -18,6 +18,7 @@ from mcp.server.fastmcp import FastMCP
 
 from bastion_state import MENU_TOKEN, asset_menu_text
 from command_policy import deletion_reason
+from job_state import SETTLED
 from mcp_server import AgentConsole
 from profiles import ProfileStore
 from ssh_otp import Console, fingerprint, send_terminal_line
@@ -27,6 +28,8 @@ import transfer
 
 
 HOST_VERIFICATION_COMMAND = 'hostname && hostname -I'
+# Answers a blocked prompt may receive. Anything else must be a new command or an interrupt.
+STDIN_ANSWERS = frozenset(('y', 'n', 'yes', 'no', ''))
 SHELL_KEEPALIVE_INTERVAL = 60
 SHELL_KEEPALIVE_INPUT = b':\r'
 SHELL_TARGET = re.compile(
@@ -351,6 +354,47 @@ class SessionConsole(AgentConsole):
                 if self.jobs.active == key:
                     self.target_ready = False
 
+    def interrupt_job(self, reason='agent requested interrupt'):
+        """Stop a foreground command with Ctrl+C and release the job slot.
+
+        Lock order is send_lock then manager.lock, matching execute_job, so a
+        concurrent job submission cannot deadlock against this call.
+        """
+        with self.send_lock:
+            with self.manager.lock:
+                key = self.jobs.active
+                if not key:
+                    raise ValueError('No active job to interrupt; nothing is running')
+                if self.human_active:
+                    raise ValueError('User holds human control; release it in SSH Workspace first')
+                status = self.jobs.items[key]['status']
+                channel = self.channel
+                if status == 'running':
+                    if channel is None or channel.closed or self.stop.is_set():
+                        raise RuntimeError('Target Shell is no longer available')
+                    channel.sendall(b'\x03')
+                self.jobs.interrupt(key, reason)
+                return {'job_id': key, 'status': 'interrupted', 'sent_ctrl_c': status == 'running'}
+
+    def send_stdin_answer(self, answer):
+        """Answer a blocking prompt with one whitelisted token plus Enter.
+
+        Only y/n/yes/no/empty are accepted so this cannot become a channel for
+        arbitrary keystrokes, passwords or inline credentials.
+        """
+        value = '' if answer is None else answer.strip().lower()
+        if value not in STDIN_ANSWERS:
+            raise ValueError('answer must be one of y, n, yes, no or an empty line')
+        with self.send_lock:
+            with self.manager.lock:
+                if self.human_active:
+                    raise ValueError('User holds human control; release it in SSH Workspace first')
+                channel = self.channel
+                if channel is None or channel.closed or self.stop.is_set():
+                    raise RuntimeError('Target Shell is no longer available')
+                channel.sendall(value.encode('utf-8') + b'\r')
+                return {'answer': value, 'sent': True, 'active_job_id': self.jobs.active}
+
     def append(self, text):
         Console.append(self, redact(text, self.secrets))
 
@@ -399,7 +443,7 @@ class SessionConsole(AgentConsole):
                 return
             reason = job['approval_reason']
             if reason:
-                job['status'] = 'awaiting_user_confirmation'
+                self.jobs.mark_awaiting(key)
         approved = self.review_command(reason + '\n\n' + job['command']) if reason else True
         with self.manager.lock:
             wrapped = self.jobs.approve(key, approved and current())
@@ -584,7 +628,12 @@ def build_server(manager):
             'through the same channel; it verifies the remote checksum before returning. '
             'Do not run those commands in the local PowerShell or Bash. '
             'Inspect script effects yourself and use deletion_summary for concrete deletion operations. '
-            'Poll ssh_result; queued does not mean an approval prompt is ready. '
+            'ssh_submit and ssh_result block up to their wait_seconds and return as soon as the job finishes; '
+            'never sleep locally between polls, just call ssh_result again with wait_seconds. '
+            'queued does not mean an approval prompt is ready. '
+            'When a job stays running because the remote prompt blocks, answer it with '
+            'ssh_stdin (y/n/yes/no/empty) or stop it with ssh_interrupt; never ask the user '
+            'to type into the terminal for this. '
             'The user completes authentication and any deletion approval in SSH Workspace.'
         ),
     )
@@ -624,7 +673,8 @@ def build_server(manager):
             key = next(key for key, value in manager.sessions.items() if value is console)
             return manager.status(key)
 
-    def submit_remote_command(command: str, session_id: str | None, deletion_summary: str | None = None) -> dict:
+    def submit_remote_command(command: str, session_id: str | None, deletion_summary: str | None = None,
+                              wait_seconds: int = 0) -> dict:
         if deletion_summary is not None and (not deletion_summary.strip() or len(deletion_summary) > 2000):
             raise ValueError('deletion_summary must describe the concrete deletion and its affected targets')
         with manager.lock:
@@ -645,18 +695,62 @@ def build_server(manager):
                 console.verification_job = (key, console.control_revision)
             manager.mark_session_used(console)
             console.events.put(('mcp_submit', (key, time.monotonic() + 300)))
-        return {'job_id': key, 'status': 'queued', 'requires_confirmation': requires_confirmation,
-                'next_action': 'Poll ssh_result. queued is not an approval request; await an actual approval.ready response before directing the user to SSH Workspace.'}
+        queued = {'job_id': key, 'status': 'queued', 'requires_confirmation': requires_confirmation,
+                  'next_action': 'Call ssh_result with wait_seconds; do not sleep locally between polls.'}
+        if wait_seconds <= 0:
+            return queued
+        # Blocking happens outside manager.lock: the SSH reader thread needs that
+        # lock to record output and finish the job, so waiting inside it deadlocks.
+        console.jobs.wait_for(key, wait_seconds)
+        with manager.lock:
+            result = console.read_job(key)
+        result['requires_confirmation'] = requires_confirmation
+        result['settled'] = result['status'] in SETTLED
+        if result['status'] == 'awaiting_user_confirmation':
+            result['next_action'] = 'Ask the user to approve in SSH Workspace 待审批命令, then call ssh_result again.'
+        elif not result['settled']:
+            result['next_action'] = 'Still running. Call ssh_result with wait_seconds again, or ssh_interrupt if it is stuck.'
+        return result
 
     @server.tool()
     def ssh_verify_host(session_id: str) -> dict:
-        """Queue a fixed read-only hostname and IP check on the user-confirmed remote Shell. Pass only session_id. Read the returned job_id with ssh_result before running other commands."""
-        return submit_remote_command(HOST_VERIFICATION_COMMAND, session_id)
+        """Run a fixed read-only hostname and IP check on the user-confirmed remote Shell and wait for its result. Pass only session_id. If status is still running, read it with ssh_result."""
+        return submit_remote_command(HOST_VERIFICATION_COMMAND, session_id, wait_seconds=10)
 
     @server.tool()
-    def ssh_submit(command: str, session_id: str | None = None, deletion_summary: str | None = None) -> dict:
-        """Queue a single-line remote command via command, not data. Agent must inspect scripts and indirect effects first. If they delete resources or data, supply deletion_summary describing targets and impact to request approval. Do not request approval merely for shell substitution or script execution. Explicit deletion is also detected locally. Poll ssh_result until done; direct the user to SSH Workspace only when approval.ready is true."""
-        return submit_remote_command(command, session_id, deletion_summary)
+    def ssh_submit(command: str, session_id: str | None = None, deletion_summary: str | None = None,
+                   wait_seconds: int = 25) -> dict:
+        """Run a single-line remote command via command, not data, and normally return the finished result. Agent must inspect scripts and indirect effects first. If they delete resources or data, supply deletion_summary describing targets and impact to request approval. Do not request approval merely for shell substitution or script execution. Explicit deletion is also detected locally. Blocks up to wait_seconds (capped at 60) so short commands finish in one call; a job needing approval returns at once with approval.ready. If status is still running, call ssh_result with wait_seconds instead of sleeping locally. Direct the user to SSH Workspace only when approval.ready is true."""
+        return submit_remote_command(command, session_id, deletion_summary, wait_seconds)
+
+    @server.tool()
+    def ssh_interrupt(session_id: str | None = None, reason: str | None = None) -> dict:
+        """Send Ctrl+C to the confirmed target Shell and stop the job that is stuck.
+
+        Use this when ssh_result keeps reporting status running because the remote
+        command waits for input or never finishes. Queued or awaiting jobs are
+        cancelled without sending bytes. Read ssh_result afterwards: the end marker
+        is lost on interrupt, so the job reports interrupted with partial output.
+        """
+        console = manager.get(session_id)
+        text = (reason or 'agent requested interrupt').strip()[:200]
+        result = console.interrupt_job(text)
+        manager.mark_session_used(console)
+        return result
+
+    @server.tool()
+    def ssh_stdin(answer: str, session_id: str | None = None) -> dict:
+        """Answer a remote interactive prompt that is blocking a submitted job.
+
+        answer must be y, n, yes, no or an empty line; anything else is rejected so
+        this stays a confirmation channel rather than a general keystroke feed.
+        Typical use is a cp overwrite prompt. Prefer ssh_interrupt when the prompt
+        should be abandoned instead of answered.
+        """
+        console = manager.get(session_id)
+        result = console.send_stdin_answer(answer)
+        manager.mark_session_used(console)
+        return result
 
     @server.tool()
     def ssh_upload(local_path: str, remote_path: str, session_id: str | None = None) -> dict:
@@ -695,10 +789,16 @@ def build_server(manager):
         return {'session_id': key, 'local_path': str(file), 'remote_path': remote_path, **result}
 
     @server.tool()
-    def ssh_result(job_id: str, session_id: str | None = None) -> dict:
-        """Read only marked job output/exit status, not login or human-terminal output. Unknown/running outcomes must not be retried blindly."""
+    def ssh_result(job_id: str, session_id: str | None = None, wait_seconds: int = 20) -> dict:
+        """Read marked job output and block until it settles or wait_seconds passes. Returns only marked output, never login or human-terminal output. Default wait 20s, capped at 60. Prefer this over sleeping locally; unknown/running outcomes must not be retried blindly."""
         with manager.lock:
-            return manager.get(session_id).read_job(job_id)
+            console = manager.get(session_id)
+        # Wait outside manager.lock: the SSH reader thread needs it to finish the job.
+        console.jobs.wait_for(job_id, wait_seconds)
+        with manager.lock:
+            result = console.read_job(job_id)
+        result['settled'] = result['status'] in SETTLED
+        return result
 
     @server.tool()
     def ssh_bastion_view(session_id: str | None = None) -> dict:
