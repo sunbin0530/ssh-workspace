@@ -87,6 +87,36 @@ class JobTests(unittest.TestCase):
         # read() holds back the unfinished line while running, so the trailing newline is gone.
         self.assertEqual(jobs.read(key)['output'], 'waiting')
 
+    def test_running_job_surfaces_a_blocking_prompt(self):
+        jobs = Jobs()
+        key = jobs.submit('cp -f a b')
+        jobs.approve(key, True)
+        jobs.feed('\nSSHOTP_' + key + '_BEGIN\n')
+        jobs.feed("cp: overwrite 'b'?")
+        result = jobs.read(key)
+        self.assertEqual(result['status'], 'running')
+        self.assertEqual(result['pending_prompt'], "cp: overwrite 'b'?")
+        self.assertIn('ssh_stdin', result['hint'])
+        # The prompt line is still not part of the ordinary output.
+        self.assertEqual(result['output'], '')
+
+    def test_unfinished_line_without_prompt_shape_stays_hidden(self):
+        jobs = Jobs()
+        key = jobs.submit('cat')
+        jobs.approve(key, True)
+        jobs.feed('\nSSHOTP_' + key + '_BEGIN\nhalf-line-no-prompt')
+        result = jobs.read(key)
+        self.assertEqual(result['output'], '')
+        self.assertNotIn('pending_prompt', result)
+
+    def test_prompt_mentioning_a_secret_is_not_surfaced(self):
+        jobs = Jobs()
+        key = jobs.submit('cat')
+        jobs.approve(key, True)
+        jobs.feed('\nSSHOTP_' + key + '_BEGIN\npassword for hunter2:')
+        result = jobs.read(key, ['hunter2'])
+        self.assertNotIn('pending_prompt', result)
+
     def test_wait_for_wakes_as_soon_as_the_reader_finishes(self):
         jobs = Jobs()
         key = jobs.submit('sleep 1')

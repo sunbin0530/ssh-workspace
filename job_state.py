@@ -11,6 +11,20 @@ from redaction import contains_credential, redact
 SETTLED = ('completed', 'rejected', 'interrupted', 'disconnected_outcome_unknown')
 MAX_WAIT_SECONDS = 60
 
+# Interactive prompts carry no trailing newline, so they land exactly in the
+# unfinished line that read() holds back to avoid leaking a half-echoed
+# credential. Recognize only confirmation-shaped prompts (never free text) so
+# the held line can be surfaced as pending_prompt without weakening that guard.
+PROMPT_PATTERN = re.compile(
+    r'(?:'
+    r'\?\s*$'                                    # cp: overwrite 'x'?
+    r'|\[(?:y/n|y/n/a|y/N|Y/n|yes/no)\]'         # [y/N]
+    r'|\((?:y/n|yes/no)\)'                       # (yes/no)
+    r'|(?:password|passphrase|密码|口令)[^\n]{0,40}[:：]\s*$'
+    r')',
+    re.I)
+PROMPT_MAX = 200
+
 
 class Jobs:
     def __init__(self, limit=131072):
@@ -149,6 +163,24 @@ class Jobs:
                 self.changed.wait(remaining)
             return True
 
+    @staticmethod
+    def _pending_prompt(tail, secrets):
+        """Return the held-back line when it is a recognizable input prompt.
+
+        Anything that already looks like or contains a credential is refused,
+        so this never becomes a side channel for secrets cut across packets.
+        """
+        line = tail.strip()
+        if not line or len(line) > PROMPT_MAX:
+            return None
+        if any(secret and secret in line for secret in secrets):
+            return None
+        if contains_credential(line):
+            return None
+        if not PROMPT_PATTERN.search(line):
+            return None
+        return redact(line, secrets)
+
     def read(self, key, secrets=()):
         with self.lock:
             job = self.items[key]
@@ -157,10 +189,16 @@ class Jobs:
                 result['interrupt_reason'] = job['interrupt_reason']
             # Include buffered output only after a verified BEGIN marker; never include SSH login output.
             if job['started'] and job['status'] == 'running':
-                result['output'] = (job['output'] + job['scan'])[:self.limit]
+                raw = (job['output'] + job['scan'])[:self.limit]
+                tail = raw.rsplit('\n', 1)[1] if '\n' in raw else raw
                 # Hold the unfinished line so a split credential cannot escape
                 # filtering through successive polls.
-                result['output'] = result['output'].rsplit('\n', 1)[0] if '\n' in result['output'] else ''
+                result['output'] = raw.rsplit('\n', 1)[0] if '\n' in raw else ''
+                prompt = self._pending_prompt(tail, secrets)
+                if prompt:
+                    result['pending_prompt'] = prompt
+                    result['hint'] = ('Remote command is waiting for input; answer with ssh_stdin '
+                                      '(y/n/yes/no or an empty line), or stop it with ssh_interrupt.')
             for secret in secrets:
                 if secret:
                     result['output'] = result['output'].replace(secret, '[REDACTED]')
