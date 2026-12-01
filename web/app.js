@@ -81,12 +81,15 @@ function selectSession(id, attempt = sessions.find(session => session.session_id
       if (data.reset) term.reset();
       if (data.error) notice(data.error);
       if (data.control) {
-        attached.humanOwned = data.control === 'human';
+        const shared = data.control === 'shared';
+        attached.humanOwned = data.control === 'human' || shared;
         term.options.disableStdin = !attached.humanOwned || connectorState !== 'online';
         if (attached.humanOwned) {
           term.focus();
           const stage = sessions.find(session => session.session_id === current)?.stage;
-          notice(stage === 'menu' ? '已人工接管，请按终端提示完成堡垒机认证。' : '已人工接管，可直接在终端输入。');
+          notice(shared ? '人机共享：可直接输入，Agent 也能发命令（Agent 任务执行时输入暂停）。'
+            : stage === 'menu' ? '已人工接管，请按终端提示完成堡垒机认证。'
+              : '已人工接管，可直接在终端输入。');
         } else {
           notice('已交还 Agent。目标 Shell 就绪后，Agent 会先核对主机名和 IP。');
         }
@@ -160,7 +163,7 @@ function renderSessions(pending = []) {
       const row = document.createElement('div');
       row.className = 'session-row';
       const b = document.createElement('button');
-      b.textContent = `${session.name} · ${session.session_id.slice(0,6)}\n${sessionStage(session)}${online && session.human_active?' · 人工接管':''}${pending.some(p=>p.session_id===session.session_id)?' · 待处理':''}`;
+      b.textContent = `${session.name} · ${session.session_id.slice(0,6)}\n${sessionStage(session)}${online && session.human_active?' · 人工接管':''}${online && !session.human_active && session.shared?' · 人机共享':''}${pending.some(p=>p.session_id===session.session_id)?' · 待处理':''}`;
       b.className = session.session_id === current ? 'active' : '';
       b.disabled = !online;
       b.onclick = async () => {
@@ -185,6 +188,7 @@ function renderSessions(pending = []) {
     renderConnectionError(online && session?.stage === 'disconnected' ? session.connection_error : null);
     $('title').textContent=session ? `${session.username}@${session.host}` : '请选择连接配置';
     const targetStatus = session?.stage === 'disconnected' ? '' : session?.human_active ? '人工操作中'
+      : session?.shared ? '人机共享 · 终端可直接输入'
       : session?.verified_host
       ? `当前主机 ${session.verified_host.hostname} (${session.verified_host.addresses.join(', ')})`
       : session?.target_confirmed ? 'Agent 已接管 · 等待核对主机'
@@ -196,7 +200,7 @@ function renderSessions(pending = []) {
     $('connect').disabled = !online || connecting;
     $('takeover').disabled=!online || !session?.connected || session.human_active;
     $('release').disabled=!online || !session?.connected || !socket?.humanOwned;
-    $('release').textContent = session?.human_active ? '交还 Agent'
+    $('release').textContent = session?.human_active || session?.shared ? '交还 Agent'
       : session?.target_confirmed ? 'Agent 已接管' : '交还 Agent';
     term.options.disableStdin = !online || !session?.connected || !socket?.humanOwned;
     const keepaliveEnabled = Boolean(session?.shell_keepalive);

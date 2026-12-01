@@ -163,20 +163,38 @@ def make_app(manager, port):
                         if console.controller not in (None, owner):
                             raise ValueError('Another browser tab owns this terminal')
                         console.controller = owner
-                        # Block tool writes immediately, before the UI processes the event.
-                        console.human_active = True
-                        console.invalidate_target()
-                        console.bastion.shared = False
-                    console.events.put(('mcp_human', True))
-                    await socket.send_json({'control': 'human'})
+                        # 已确认的目标 Shell 上进入共享模式：键盘可输入，工具仍可提交命令。
+                        # 共享不失效目标、不递增 revision，因此不需要来回重新核对主机。
+                        jobs = getattr(console, 'jobs', None)
+                        console.shared = bool(
+                            getattr(console, 'auth_stage', None) == 'shell'
+                            and getattr(console, 'verified_host', None)
+                            and getattr(console, 'shell_keepalive', False)
+                            and not (jobs and jobs.active)
+                            and not getattr(console, 'navigation_pending', False))
+                        if console.shared:
+                            console.human_active = False
+                        else:
+                            # 登录/菜单/目标未确认时仍独占：工具写入立即被阻断。
+                            console.human_active = True
+                            console.invalidate_target()
+                            console.bastion.shared = False
+                    if console.shared:
+                        await socket.send_json({'control': 'shared'})
+                    else:
+                        console.events.put(('mcp_human', True))
+                        await socket.send_json({'control': 'human'})
                 elif value['type'] == 'release':
                     release_error = None
                     with manager.lock:
                         if console.controller == owner:
+                            was_exclusive = console.human_active
                             console.controller = None
                             console.human_active = False
+                            console.shared = False
                             try:
-                                if console.auth_stage == 'shell':
+                                # 只有独占模式才失效过目标；共享模式从未失效，无需重新确认。
+                                if was_exclusive and console.auth_stage == 'shell':
                                     console.queue_target_confirmation(console.control_revision)
                                 console.events.put(('mcp_human', False))
                             except ValueError as error:
@@ -190,11 +208,17 @@ def make_app(manager, port):
                     else:
                         await socket.send_json({'control': 'released'})
                 elif value['type'] == 'input':
-                    if console.controller != owner or not console.human_active:
+                    if console.controller != owner or not (console.human_active or console.shared):
                         raise ValueError('Take over the terminal before typing')
+                    if console.shared and (console.jobs.active or console.navigation_pending):
+                        raise ValueError('Agent 任务执行中，请等结果出来再输入')
                     text = value['data']
                     if not isinstance(text, str) or len(text) > 32768:
                         raise ValueError('Invalid terminal input')
+                    # 记录人最后一次按键与未提交的行内容，工具侧据此避让，避免命令被拼接。
+                    note = getattr(console, 'note_human_input', None)
+                    if note:
+                        note(text)
 
                     def send():
                         with console.send_lock:
@@ -223,8 +247,11 @@ def make_app(manager, port):
             with manager.lock:
                 if console.controller == owner:
                     console.controller = None
-                    console.human_active = False
-                    console.invalidate_target()
+                    if console.human_active:
+                        # 独占接管中断开：终端上可能已经跳到别的机器，目标断言失效。
+                        console.human_active = False
+                        console.invalidate_target()
+                    console.shared = False
                     console.events.put(('mcp_human', False))
 
     app = Starlette(routes=[

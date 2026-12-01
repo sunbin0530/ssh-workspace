@@ -56,6 +56,11 @@ class SessionConsole(AgentConsole):
         self.shell_keepalive = True
         self.control_revision = 0
         self.controller = None
+        # 共享写：浏览器终端的键盘可用，同时工具仍可提交命令（仅限已确认的目标 Shell）。
+        # 与 human_active 的区别：共享模式不 invalidate_target，不需要重新确认主机。
+        self.shared = False
+        self.last_human_input_at = 0.0
+        self.pending_human_input = 0
         self.transfer = None
         self.prompt_lock = threading.Lock()
         self.browser_prompt = None
@@ -116,6 +121,31 @@ class SessionConsole(AgentConsole):
 
     def review_command(self, command):
         return self.request_prompt('approval', '确认远端命令', redact(command, self.secrets)) is True
+
+    def tool_write_blocked(self, grace=1.5, typing_ttl=30):
+        """工具写入闸门。
+
+        human_active：登录/菜单阶段由人独占，工具一律不写。
+        shared：人在终端里也能敲键，只有「无在跑任务 + 输入行没有未提交的内容 +
+        最近 grace 秒没按键」时才允许工具写入，避免两个来源的字节在同一个 PTY 上交错，
+        把半条命令拼接起来。typing_ttl 之后仍未回车视为放弃该行。
+        """
+        if self.human_active:
+            return True
+        if not getattr(self, 'shared', False):
+            return False
+        idle = time.monotonic() - getattr(self, 'last_human_input_at', 0.0)
+        if self.jobs.active or idle < grace:
+            return True
+        return bool(getattr(self, 'pending_human_input', 0)) and idle < typing_ttl
+
+    def note_human_input(self, text):
+        """记录人在共享终端里的按键；回车表示一行已提交，计数清零。"""
+        self.last_human_input_at = time.monotonic()
+        if '\n' in text or '\r' in text:
+            self.pending_human_input = 0
+        else:
+            self.pending_human_input = getattr(self, 'pending_human_input', 0) + len(text)
 
     def invalidate_target(self):
         """Caller holds the manager lock. Invalidate queued work and open approvals."""
@@ -613,7 +643,8 @@ class Manager:
                 'verification_command': HOST_VERIFICATION_COMMAND if confirmed and not verified_host else None,
                 'shell_keepalive': console.shell_keepalive,
                 'transfer': (getattr(console, 'transfer', None) or {}).get('remote_path'),
-                'human_active': console.human_active, 'asset_menu_shared': console.bastion.shared,
+                'human_active': console.human_active, 'shared': getattr(console, 'shared', False),
+                'asset_menu_shared': console.bastion.shared,
                 'active_job_id': console.jobs.active, 'navigation': console.navigation, 'window_closed': console.closed}
 
 
@@ -683,7 +714,11 @@ def build_server(manager):
                 raise ValueError('The target Shell is no longer active. Select the target from the bastion menu, then confirm and verify the host again.')
             if getattr(console, 'transfer', None):
                 raise ValueError('A file upload is in progress; read its result before sending commands')
-            if console.human_active or not console.target_ready or console.stop.is_set() or console.navigation_pending:
+            if console.human_active:
+                raise ValueError('User holds human control; release it in SSH Workspace first')
+            if console.tool_write_blocked():
+                raise ValueError('User is typing in the shared terminal; retry in a moment')
+            if not console.target_ready or console.stop.is_set() or console.navigation_pending:
                 raise ValueError('User must release human control and confirm the target Shell locally')
             verifying = console.verified_host is None
             if verifying and command.strip() != HOST_VERIFICATION_COMMAND:
@@ -745,7 +780,8 @@ def build_server(manager):
         answer must be y, n, yes, no or an empty line; anything else is rejected so
         this stays a confirmation channel rather than a general keystroke feed.
         Typical use is a cp overwrite prompt. Prefer ssh_interrupt when the prompt
-        should be abandoned instead of answered.
+        should be abandoned instead of answered. ssh_result reports such a blocked
+        job as status=running with pending_prompt set.
         """
         console = manager.get(session_id)
         result = console.send_stdin_answer(answer)
@@ -766,7 +802,11 @@ def build_server(manager):
         with manager.lock:
             console = manager.get(session_id)
             key = next(key for key, value in manager.sessions.items() if value is console)
-            if console.human_active or not console.target_ready or console.stop.is_set() or console.navigation_pending:
+            if console.human_active:
+                raise ValueError('User holds human control; release it in SSH Workspace first')
+            if console.tool_write_blocked():
+                raise ValueError('User is typing in the shared terminal; retry in a moment')
+            if not console.target_ready or console.stop.is_set() or console.navigation_pending:
                 raise ValueError('User must release human control and confirm the target Shell locally')
             if not console.verified_host:
                 raise ValueError('Verify the current host with ssh_verify_host before uploading')
@@ -790,7 +830,7 @@ def build_server(manager):
 
     @server.tool()
     def ssh_result(job_id: str, session_id: str | None = None, wait_seconds: int = 20) -> dict:
-        """Read marked job output and block until it settles or wait_seconds passes. Returns only marked output, never login or human-terminal output. Default wait 20s, capped at 60. Prefer this over sleeping locally; unknown/running outcomes must not be retried blindly."""
+        """Read marked job output and block until it settles or wait_seconds passes. Returns only marked output, never login or human-terminal output. Default wait 20s, capped at 60. Prefer this over sleeping locally; unknown/running outcomes must not be retried blindly. A running job that sits on an interactive prompt returns pending_prompt: answer it with ssh_stdin or stop it with ssh_interrupt instead of polling again."""
         with manager.lock:
             console = manager.get(session_id)
         # Wait outside manager.lock: the SSH reader thread needs it to finish the job.
