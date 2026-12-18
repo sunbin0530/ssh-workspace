@@ -26,7 +26,8 @@ from profiles import Profile, ProfileStore
 DEFAULT = Profile("test-bastion", "Test bastion", "192.0.2.10", "tester", adapter="company-bastion")
 from terminal_buffer import TerminalBuffer
 from terminal_web import make_app
-from universal_server import HOST_VERIFICATION_COMMAND, SHELL_KEEPALIVE_INTERVAL, Manager, SessionConsole, build_server
+from universal_server import (HOST_VERIFICATION_COMMAND, PREVIOUS_RESULTS_KEEP, SHELL_KEEPALIVE_INTERVAL,
+                              Manager, SessionConsole, build_server)
 
 
 class UniversalTests(unittest.TestCase):
@@ -163,7 +164,9 @@ class UniversalTests(unittest.TestCase):
         old.shell_keepalive = False
         old.terminal = TerminalBuffer()
         old.terminal.append(b'old shell output')
-        old.previous_results = {}
+        # Carried-over results are capped: 80 stale entries plus the live job must not survive whole.
+        old.previous_results = {'stale-%03d' % index: {'status': 'completed', 'output': 'x'}
+                                for index in range(80)}
         old.secrets = []
         old.jobs = Jobs()
         job_id = old.jobs.submit('pwd')
@@ -194,6 +197,8 @@ class UniversalTests(unittest.TestCase):
         self.assertEqual(new.terminal_dimensions, (120, 35))
         self.assertFalse(new.shell_keepalive)
         self.assertIn(b'old shell output', new.terminal.since(0)[1])
+        self.assertLessEqual(len(new.previous_results), PREVIOUS_RESULTS_KEEP)
+        self.assertIn(job_id, new.previous_results)
         self.assertEqual(new.read_job(job_id)['status'], 'disconnected_outcome_unknown')
         self.assertFalse(new.target_ready)
         self.assertIsNone(new.jobs.active)
@@ -207,6 +212,16 @@ class UniversalTests(unittest.TestCase):
         self.assertEqual((cursor, data, reset), (8, b'45678', True))
         buffer.append(b'9')
         self.assertEqual(buffer.since(cursor), (9, b'9', False))
+
+    def test_terminal_buffer_stays_bounded_under_continuous_output(self):
+        buffer = TerminalBuffer(limit=1000)
+        for index in range(500):
+            buffer.append(b'%04d' % index)
+        self.assertEqual(buffer.end, 2000)
+        self.assertLessEqual(buffer.size, 1000)
+        self.assertTrue(all(len(chunk) <= 1000 for chunk in buffer.chunks))
+        cursor, data, reset = buffer.since(0)
+        self.assertEqual((cursor, len(data), reset), (2000, 1000, True))
 
     def test_interrupt_sends_ctrl_c_and_releases_the_job(self):
         console = SessionConsole.__new__(SessionConsole)
@@ -606,14 +621,15 @@ async def smoke(server_path=None):
         async with ClientSession(reader, writer) as session:
             await session.initialize()
             tools = await session.list_tools()
-            assert {tool.name for tool in tools.tools} == {'ssh_profiles','ssh_connect','ssh_open_ui','ssh_sessions','ssh_status','ssh_verify_host','ssh_submit','ssh_result','ssh_bastion_view','ssh_bastion_send'}
+            assert {tool.name for tool in tools.tools} == {'ssh_profiles','ssh_connect','ssh_open_ui','ssh_sessions','ssh_status','ssh_verify_host','ssh_probe','ssh_submit','ssh_result','ssh_interrupt','ssh_stdin','ssh_upload','ssh_write','ssh_bastion_view','ssh_bastion_send'}
             profiles = await session.call_tool('ssh_profiles', {})
             assert not profiles.isError
             sessions = await session.call_tool('ssh_sessions', {})
             assert not sessions.isError
             rejected = await session.call_tool('ssh_submit', {'command':'pwd'})
             assert rejected.isError
-            print('PASS: universal MCP handshake, 10 tools, profile/session discovery, no-session command blocked')
+            print('PASS: universal MCP handshake, %d tools, profile/session discovery, '
+                  'no-session command blocked' % len(tools.tools))
 
 
 if __name__ == '__main__':

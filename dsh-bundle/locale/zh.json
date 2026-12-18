@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "SSH Workspace",
+    "description": "通过本地 stdio MCP 服务器在远端 Linux 主机上执行命令，人与 Agent 共用同一个 SSH 终端。安装后在新会话里调用 ssh_connect 打开本地网页：你手动新增主机、核对指纹、登录并选机，再点「交还 Agent」；之后 Agent 用 ssh_submit 提交命令、用 ssh_result 读取结果。会删除数据的命令需要你在网页的「待审批命令」中确认。该组合包同时把 ssh-workspace 技能注册到会话的技能目录。关闭插件后 mcp__ssh_otp__* 工具随即消失，已打开的 SSH 会话随 MCP 进程退出而断开。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

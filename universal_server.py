@@ -20,14 +20,18 @@ from bastion_state import MENU_TOKEN, asset_menu_text
 from command_policy import deletion_reason
 from job_state import SETTLED
 from mcp_server import AgentConsole
+from probe import build_probe_command, missing_sections, parse_probe_output, select_sections
 from profiles import ProfileStore
-from ssh_otp import Console, fingerprint, send_terminal_line
+from ssh_otp import Console, fingerprint, send_command_line, send_terminal_line
 from terminal_buffer import TerminalBuffer
 from redaction import redact
 import transfer
 
 
 HOST_VERIFICATION_COMMAND = 'hostname && hostname -I'
+# Results carried across a reconnect. Each entry can hold a whole capped job output (128 KiB),
+# so an uncapped dictionary grows by megabytes on every re-authentication of a long session.
+PREVIOUS_RESULTS_KEEP = 50
 # Answers a blocked prompt may receive. Anything else must be a new command or an interrupt.
 STDIN_ANSWERS = frozenset(('y', 'n', 'yes', 'no', ''))
 SHELL_KEEPALIVE_INTERVAL = 60
@@ -310,6 +314,10 @@ class SessionConsole(AgentConsole):
     def read_job(self, job_id):
         if job_id in self.previous_results:
             return self.previous_results[job_id]
+        if job_id not in self.jobs.items:
+            # A pruned or mismatched id used to surface as a KeyError; say what to do instead.
+            raise ValueError('Unknown job_id for this session; recent settled jobs are pruned, '
+                             'so read a result before starting new work')
         result = self.jobs.read(job_id, self.secrets)
         if result['status'] == 'awaiting_user_confirmation':
             prompt = self.prompt_view()
@@ -376,8 +384,8 @@ class SessionConsole(AgentConsole):
                 channel = self.channel
                 if channel is None or channel.closed or not allowed():
                     raise RuntimeError('Target Shell is no longer available')
-                send_terminal_line(channel, wrapped, self.stop, pause=.005,
-                                   abort_if=lambda: not allowed(), guard=self.manager.lock)
+                send_command_line(channel, wrapped, self.stop, pause=.001,
+                                  abort_if=lambda: not allowed(), guard=self.manager.lock)
         except Exception:
             with self.manager.lock:
                 self.jobs.uncertain(key)
@@ -568,6 +576,9 @@ class Manager:
                 with old.jobs.lock:
                     for job_id in old.jobs.items:
                         console.previous_results[job_id] = old.jobs.read(job_id, old.secrets)
+                # Keep the newest results only; the oldest are the least likely to be re-read.
+                while len(console.previous_results) > PREVIOUS_RESULTS_KEEP:
+                    console.previous_results.pop(next(iter(console.previous_results)))
                 old.close()
                 self.sessions[key] = console
                 self.select_session(key)
@@ -655,6 +666,9 @@ def build_server(manager):
             'Use ssh_sessions to discover session IDs. After the user confirms the target Shell, '
             'call ssh_verify_host and then ssh_result before other remote commands. '
             'For remote Linux commands use ssh_submit with a single-line command argument, not data. '
+            'After host verification prefer ssh_probe for the standard environment snapshot '
+            '(identity, system, resources, network, runtimes, versions, workload, containers) '
+            'instead of writing that battery by hand. '
             'When content cannot fit one command line, call ssh_upload to copy a local file '
             'through the same channel; it verifies the remote checksum before returning. '
             'Do not run those commands in the local PowerShell or Bash. '
@@ -753,6 +767,41 @@ def build_server(manager):
         return submit_remote_command(HOST_VERIFICATION_COMMAND, session_id, wait_seconds=10)
 
     @server.tool()
+    def ssh_probe(session_id: str | None = None, sections: str | None = None,
+                  wait_seconds: int | None = None) -> dict:
+        """Run one fixed, read-only environment probe on the confirmed target and return labeled sections.
+
+        Use it right after ssh_verify_host instead of writing a whoami/version/ports battery by hand:
+        identity, system, resources, network, runtimes, versions, workload and containers come back
+        as separate sections with exit codes, in one round trip. It runs no user-supplied command, so
+        it needs no deletion approval. `sections` is a comma-separated filter over those names.
+        If the result is still running, call ssh_result before sending anything else.
+
+        Each section is bounded on the remote side, so a wedged command reports exit 124 instead of
+        holding the probe open. wait_seconds only bounds how long one call blocks, and it defaults to
+        a budget derived from the section count; it returns as soon as the job settles, so passing a
+        larger value costs nothing unless the remote really hangs.
+        """
+        names = [item.strip() for item in sections.split(',')] if sections else None
+        # The wait is a backstop, not the primary bound: remote sections already time out on their own.
+        budget = min(55, 10 + 6 * len(select_sections(names)))
+        if wait_seconds is not None:
+            budget = wait_seconds
+        token = 'PRB' + uuid.uuid4().hex[:10]
+        result = submit_remote_command(build_probe_command(token, names), session_id, None, budget)
+        with manager.lock:
+            console = manager.get(session_id)
+            key = next(key for key, value in manager.sessions.items() if value is console)
+            host = console.verified_host
+        result['session_id'] = key
+        result['probe'] = {'host': host, 'sections': [], 'missing': []}
+        if result.get('status') == 'completed':
+            found = parse_probe_output(result.pop('output', '') or '', token)
+            result['probe']['sections'] = found
+            result['probe']['missing'] = missing_sections(found, names)
+        return result
+
+    @server.tool()
     def ssh_submit(command: str, session_id: str | None = None, deletion_summary: str | None = None,
                    wait_seconds: int = 25) -> dict:
         """Run a single-line remote command via command, not data, and normally return the finished result. Agent must inspect scripts and indirect effects first. If they delete resources or data, supply deletion_summary describing targets and impact to request approval. Do not request approval merely for shell substitution or script execution. Explicit deletion is also detected locally. Blocks up to wait_seconds (capped at 60) so short commands finish in one call; a job needing approval returns at once with approval.ready. If status is still running, call ssh_result with wait_seconds instead of sleeping locally. Direct the user to SSH Workspace only when approval.ready is true."""
@@ -788,6 +837,21 @@ def build_server(manager):
         manager.mark_session_used(console)
         return result
 
+    def require_transfer_target(console):
+        """Shared guards for any PTY transfer; both callers must reject the same states."""
+        if console.human_active:
+            raise ValueError('User holds human control; release it in SSH Workspace first')
+        if console.tool_write_blocked():
+            raise ValueError('User is typing in the shared terminal; retry in a moment')
+        if not console.target_ready or console.stop.is_set() or console.navigation_pending:
+            raise ValueError('User must release human control and confirm the target Shell locally')
+        if not console.verified_host:
+            raise ValueError('Verify the current host with ssh_verify_host before transferring files')
+        if console.jobs.active:
+            raise ValueError('Another command is in progress; read its result first')
+        if console.transfer:
+            raise ValueError('Another transfer is in progress')
+
     @server.tool()
     def ssh_upload(local_path: str, remote_path: str, session_id: str | None = None) -> dict:
         """Upload one local file into the confirmed remote Shell over the existing SSH channel.
@@ -802,18 +866,7 @@ def build_server(manager):
         with manager.lock:
             console = manager.get(session_id)
             key = next(key for key, value in manager.sessions.items() if value is console)
-            if console.human_active:
-                raise ValueError('User holds human control; release it in SSH Workspace first')
-            if console.tool_write_blocked():
-                raise ValueError('User is typing in the shared terminal; retry in a moment')
-            if not console.target_ready or console.stop.is_set() or console.navigation_pending:
-                raise ValueError('User must release human control and confirm the target Shell locally')
-            if not console.verified_host:
-                raise ValueError('Verify the current host with ssh_verify_host before uploading')
-            if console.jobs.active:
-                raise ValueError('Another command is in progress; read its result first')
-            if console.transfer:
-                raise ValueError('Another upload is in progress')
+            require_transfer_target(console)
             file = transfer.check_local(local_path)
             try:
                 data = file.read_bytes()
@@ -827,6 +880,32 @@ def build_server(manager):
                 console.transfer = None
         manager.mark_session_used(console)
         return {'session_id': key, 'local_path': str(file), 'remote_path': remote_path, **result}
+
+    @server.tool()
+    def ssh_write(remote_path: str, content: str, session_id: str | None = None) -> dict:
+        """Write Agent-provided text to a remote file over the same SSH channel and verify it.
+
+        Use it when the payload is text already in hand — a script, a config fragment, a service
+        unit — instead of staging a local file and calling ssh_upload. Bytes travel as base64
+        through the PTY and the remote md5 must match before returning, so the parent directory of
+        remote_path must already exist. Content is capped at 256 KiB; send larger or binary
+        payloads with ssh_upload. The same target verification and human-control guards as
+        ssh_upload apply, and credential destinations such as ~/.ssh/id_rsa are refused.
+        """
+        data = transfer.check_content(content)
+        transfer.check_content_target(remote_path)
+        with manager.lock:
+            console = manager.get(session_id)
+            key = next(key for key, value in manager.sessions.items() if value is console)
+            require_transfer_target(console)
+            console.transfer = {'remote_path': remote_path, 'source': 'content'}
+        try:
+            result = transfer.upload(console, data, remote_path)
+        finally:
+            with manager.lock:
+                console.transfer = None
+        manager.mark_session_used(console)
+        return {'session_id': key, 'remote_path': remote_path, **result}
 
     @server.tool()
     def ssh_result(job_id: str, session_id: str | None = None, wait_seconds: int = 20) -> dict:

@@ -1,0 +1,23 @@
+# SSH Workspace bundle: one stdio MCP server row.
+# Absolute paths keep the bundle self-contained next to the checkout it ships in.
+- insert:
+    - id: dsh-ssh-workspace
+      name: '@local/dsh-ssh-workspace'
+      config: {}
+
+    - id: mcp-server-ssh-otp
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: ssh_otp
+        transport: stdio
+        command: 'D:\skill-tools\ssh-workspace\.venv\Scripts\python.exe'
+        args:
+          - 'D:\skill-tools\ssh-workspace\mcp_server.py'
+        cwd: 'D:\skill-tools\ssh-workspace'
+        # 仅在对方只支持 ssh-rsa 主机密钥时保留；改成 '0' 或删除该键即恢复默认的 SHA-2 基线。
+        env:
+          PYTHONIOENCODING: utf-8
+          PYTHONUTF8: '1'
+          SSH_WORKSPACE_LEGACY_SHA1: '1'
+        startupTimeoutMs: 30000
+        failOnStartupError: false

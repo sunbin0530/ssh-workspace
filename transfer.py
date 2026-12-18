@@ -19,6 +19,10 @@ import time
 
 CHUNK = 3000
 MAX_BYTES = 64 * 1024 * 1024
+# Agent-authored text is bounded well below the file limit: megabytes of generated content means
+# the caller is doing something wrong, and base64 through a PTY is slow. Larger payloads belong in
+# a local file sent with ssh_upload.
+MAX_CONTENT_BYTES = 256 * 1024
 TAG_PREFIX = 'SSHOTP_UP_'
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 
@@ -27,6 +31,10 @@ ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 SENSITIVE_NAMES = {'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519', '.netrc',
                    '.pgpass', '.git-credentials', 'credentials', 'shadow'}
 SENSITIVE_DIRS = {'.ssh', '.aws', '.gnupg', '.kube', '.docker'}
+# `.env.example` and friends carry no secret and are a normal thing to write. `.env` and
+# `.env.production` are refused: over-refusing would push callers to ssh_submit one-liners,
+# which verifies nothing.
+TEMPLATE_SUFFIXES = ('example', 'sample', 'template', 'dist')
 
 
 def check_local(path):
@@ -74,6 +82,35 @@ def check_remote_path(remote_path):
         raise ValueError('remote_path must be a single line without control characters')
     if len(remote_path) > 4000:
         raise ValueError('remote_path is too long')
+    return remote_path
+
+
+def check_content(content):
+    """Validate Agent-supplied text before it becomes upload bytes."""
+    if not isinstance(content, str):
+        raise ValueError('content must be a string')
+    data = content.encode('utf-8')
+    if len(data) > MAX_CONTENT_BYTES:
+        raise ValueError('content exceeds the %d byte limit; stage a local file and use ssh_upload'
+                         % MAX_CONTENT_BYTES)
+    return data
+
+
+def check_content_target(remote_path):
+    """Validate the destination of Agent-supplied text.
+
+    The same credential guard as check_local, applied to the destination path: writing a private
+    key or a cloud credential file from chat leaks exactly what uploading one would leak.
+    """
+    check_remote_path(remote_path)
+    parts = [part for part in remote_path.replace('\\', '/').split('/') if part and part != '~']
+    name = (parts[-1] if parts else '').lower()
+    if name in SENSITIVE_NAMES:
+        raise ValueError('Refusing to write a credential file')
+    if name.startswith('.env') and name[len('.env'):].lstrip('.') not in TEMPLATE_SUFFIXES:
+        raise ValueError('Refusing to write a credential file')
+    if any(part.lower() in SENSITIVE_DIRS for part in parts[:-1]):
+        raise ValueError('Refusing to write inside a credential directory')
     return remote_path
 
 

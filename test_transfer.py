@@ -131,6 +131,42 @@ class RemotePathTests(unittest.TestCase):
         self.assertNotIn("it's", command)
 
 
+class ContentWriteTests(unittest.TestCase):
+    """The ssh_write path: Agent text becomes bytes, then takes the same verified transfer."""
+
+    def test_text_round_trip_reaches_the_remote_byte_for_byte(self):
+        console = Console()
+        text = '#!/bin/sh\necho 你好\n'
+        result = transfer.upload(console, transfer.check_content(text), '/tmp/run.sh', pause=0)
+        self.assertTrue(result['verified'])
+        self.assertEqual(base64.b64decode(console.channel.payload), text.encode('utf-8'))
+
+    def test_content_limit_is_enforced(self):
+        original = transfer.MAX_CONTENT_BYTES
+        transfer.MAX_CONTENT_BYTES = 4
+        try:
+            self.assertEqual(transfer.check_content('1234'), b'1234')
+            with self.assertRaises(ValueError):
+                transfer.check_content('12345')
+        finally:
+            transfer.MAX_CONTENT_BYTES = original
+
+    def test_content_must_be_text(self):
+        with self.assertRaises(ValueError):
+            transfer.check_content(b'bytes')
+
+    def test_credential_destinations_are_refused(self):
+        for path in ('/root/.ssh/id_rsa', '~/.aws/credentials', '/app/.env.production',
+                     '/home/u/.docker/config.json'):
+            with self.assertRaises(ValueError, msg=path):
+                transfer.check_content_target(path)
+
+    def test_ordinary_destinations_are_accepted(self):
+        for path in ('/tmp/run.sh', '/etc/systemd/system/app.service',
+                     '/home/u/app/.env.example', '/opt/ssh/id_rsa.pub'):
+            self.assertEqual(transfer.check_content_target(path), path)
+
+
 class UploadTests(unittest.TestCase):
     def test_round_trip_is_verified(self):
         console = Console()

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "SSH Workspace",
+    "description": "Runs remote Linux commands through a local stdio MCP server while you and the agent share one SSH terminal. After installation, call ssh_connect in a session to open the local web page; you add the host, verify its fingerprint, log in, pick a target and click 交还 Agent, then the agent submits commands with ssh_submit and reads results with ssh_result. Commands that delete data wait for your confirmation under 待审批命令. The bundle also registers the ssh-workspace skill with this session's skill catalog. Turning the plugin off removes the mcp__ssh_otp__* tools and disconnects the SSH sessions it opened.",
+    "detail": "docs/DETAIL.md"
+  }
+}

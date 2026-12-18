@@ -16,6 +16,13 @@ import paramiko
 from command_policy import deletion_reason
 from adapters import authentication_options, get_adapter
 from bastion_state import asset_menu_text
+import legacy_ssh
+
+# One recv per 50 ms capped model-visible job output at ~320 KiB/s; drain what the channel already
+# holds first, but in bounded passes so a stop or a prompt is still serviced promptly.
+RECV_BYTES = 32768
+DRAIN_LIMIT = 8
+SHELL_POLL_SECONDS = .05
 
 CHECKS = 'hostname\nuname -m\nkubectl config current-context\nkubectl get nodes -o wide\nkubectl get storageclass'
 ANSI = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)')
@@ -32,6 +39,35 @@ def send_terminal_line(channel, text, stop, pause=.04, abort_if=None, guard=None
             if stop.is_set() or (abort_if and abort_if()):
                 raise RuntimeError('Connection cancelled')
             channel.sendall(char.encode('utf-8'))
+        if stop.wait(pause):
+            raise RuntimeError('Connection cancelled')
+    if stop.wait(.2):
+        raise RuntimeError('Connection cancelled')
+    with guard if guard is not None else nullcontext():
+        if stop.is_set() or (abort_if and abort_if()):
+            raise RuntimeError('Agent input paused by human takeover')
+        channel.sendall(b'\r')
+
+
+# Command payloads run on an already-confirmed Shell, where the same channel already carries 3 KB
+# base64 packets during an upload. Typing them one byte per 5 ms made a 1705-character probe cost
+# 8.5 s before the remote had even seen the line, so commands travel in bounded chunks instead.
+# Interactive logins keep the per-character path above: a legacy bastion reads input per packet.
+COMMAND_CHUNK = 256
+
+
+def send_command_line(channel, text, stop, pause=.001, abort_if=None, guard=None, chunk=COMMAND_CHUNK):
+    """Send one prepared command line in chunks, with CR on its own after a short pause."""
+    if any(char in text for char in '\r\n\x00'):
+        raise ValueError('Expected one terminal line without control characters')
+    if chunk < 1:
+        raise ValueError('chunk must be at least one character')
+    for index in range(0, len(text), chunk):
+        piece = text[index:index + chunk]
+        with guard if guard is not None else nullcontext():
+            if stop.is_set() or (abort_if and abort_if()):
+                raise RuntimeError('Connection cancelled')
+            channel.sendall(piece.encode('utf-8'))
         if stop.wait(pause):
             raise RuntimeError('Connection cancelled')
     if stop.wait(.2):
@@ -84,14 +120,39 @@ class Console:
         self.root.protocol('WM_DELETE_WINDOW', self.close)
         self.pump_timer = self.root.after(100, self.pump)
 
+    # The Tk console window is hidden in the Agent compositions (the browser owns the visible
+    # terminal), and `see()` on an unmapped ScrolledText costs seconds once the buffer grows. That
+    # runs on the same thread that dispatches Agent jobs, so a slow redraw stalled command execution
+    # outright. Keep the widget bounded, scroll only when it is actually viewable, and throttle it.
+    MAX_OUTPUT_CHARS = 262144
+    SEE_INTERVAL_SECONDS = .2
+
     def append(self, text):
         for secret in self.secrets:
             if secret:
                 text = text.replace(secret, '[REDACTED]')
         self.output.configure(state='normal')
         self.output.insert('end', text)
-        self.output.see('end')
+        self.output_chars = getattr(self, 'output_chars', 0) + len(text)
+        excess = self.output_chars - self.MAX_OUTPUT_CHARS
+        if excess > 0:
+            self.output.delete('1.0', '1.0 + %d chars' % excess)
+            self.output_chars -= excess
         self.output.configure(state='disabled')
+        self.scroll_to_end()
+
+    def scroll_to_end(self):
+        """Scroll a visible console at most every SEE_INTERVAL_SECONDS seconds."""
+        now = time.monotonic()
+        if now - getattr(self, 'last_see_at', 0.0) < self.SEE_INTERVAL_SECONDS:
+            return
+        self.last_see_at = now
+        try:
+            if not self.output.winfo_viewable():
+                return
+            self.output.see('end')
+        except tk.TclError:
+            pass
 
     def ask_secret(self, title, prompt):
         return self.ask_input(title, prompt, secret=True)
@@ -170,6 +231,9 @@ class Console:
             self.events.put(('status', '正在连接 SSH…'))
             sock = socket.create_connection((self.args.host, self.args.port), timeout=15)
             phase = 'handshake'
+            notice = legacy_ssh.enable_if_requested()
+            if notice:
+                self.events.put(('output', notice + '\n'))
             transport = paramiko.Transport(sock)
             self.transport = transport
             if self.stop.is_set():
@@ -202,8 +266,9 @@ class Console:
             import codecs
             decoder = codecs.getincrementaldecoder('utf-8')('replace')
             while not self.stop.is_set() and not channel.closed:
-                if channel.recv_ready():
-                    data = channel.recv(16384)
+                drained = 0
+                while not self.stop.is_set() and channel.recv_ready() and drained < DRAIN_LIMIT:
+                    data = channel.recv(RECV_BYTES)
                     if not data:
                         break
                     self.on_terminal_data(data)
@@ -218,9 +283,10 @@ class Console:
                     if previous_stage == 'shell' and self.auth_stage == 'submitted':
                         tail = ''
                     last_received = time.monotonic()
-                elif channel.exit_status_ready():
+                    drained += 1
+                if drained == 0 and channel.exit_status_ready():
                     break
-                elif (idle_seconds := time.monotonic() - last_received) > .25:
+                if drained == 0 and (idle_seconds := time.monotonic() - last_received) > .25:
                     # Wait until the entire prompt arrives before reacting. No LLM in this loop.
                     auth_pending = (not self.browser_handles_bastion_auth and self.adapter.post_login_mfa
                                     and self.auth_stage in ('menu', 'authenticating'))
@@ -256,7 +322,8 @@ class Console:
                     elif self.on_terminal_idle(tail, idle_seconds):
                         # Require a new remote prompt before any further keepalive.
                         tail = ''
-                time.sleep(.05)
+                if drained == 0:
+                    time.sleep(SHELL_POLL_SECONDS)
             if not self.stop.is_set():
                 error = transport.get_exception()
                 self.on_connection_error(phase, error or EOFError('远端已关闭 SSH 通道，未提供关闭原因'))

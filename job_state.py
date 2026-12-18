@@ -11,6 +11,9 @@ from redaction import contains_credential, redact
 SETTLED = ('completed', 'rejected', 'interrupted', 'disconnected_outcome_unknown')
 MAX_WAIT_SECONDS = 60
 
+# 每个会话保留多少条已结算任务记录用于排查；更早的会被回收。
+SETTLED_KEEP = 50
+
 # Interactive prompts carry no trailing newline, so they land exactly in the
 # unfinished line that read() holds back to avoid leaking a half-echoed
 # credential. Recognize only confirmation-shaped prompts (never free text) so
@@ -35,6 +38,25 @@ class Jobs:
         self.items = {}
         self.active = None
 
+    def _prune_settled(self):
+        """回收已结算的旧任务，避免长会话撞上 100 条上限。
+
+        只回收 SETTLED 且不是 disconnected_outcome_unknown 的记录：后者代表
+        「结果未知、需人工核实」，必须保留。最近 SETTLED_KEEP 条仍然留着供排查。
+        调用方必须已持有 self.lock。
+        """
+        if self.active and self.active in self.items:
+            keep_active = True
+        else:
+            keep_active = False
+        removable = [key for key, job in self.items.items()
+                     if job['status'] in SETTLED
+                     and job['status'] != 'disconnected_outcome_unknown'
+                     and not (keep_active and key == self.active)]
+        excess = len(removable) - SETTLED_KEEP
+        for key in removable[:excess] if excess > 0 else ():
+            self.items.pop(key, None)
+
     def submit(self, command, deletion_summary=None):
         if not command.strip() or len(command) > 8000 or any(ord(c) < 32 for c in command):
             raise ValueError('Use a nonempty single-line command, at most 8000 characters, without control characters')
@@ -43,6 +65,7 @@ class Jobs:
         with self.lock:
             if self.active:
                 raise ValueError('Another job is pending or running; inspect its status first')
+            self._prune_settled()
             if len(self.items) >= 100:
                 raise ValueError('Session job limit reached; start a new connector after reviewing results')
             key = uuid.uuid4().hex

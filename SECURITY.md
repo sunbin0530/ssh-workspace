@@ -20,6 +20,14 @@ Each queued Agent command is bound to its target-control revision. Human takeove
 
 Hostname/IP checks and prompt parsing help prevent accidental target confusion. Output from a compromised remote system can be forged. Inner bastion targets are not independently authenticated by this tool.
 
+## Legacy host-key compatibility
+
+Paramiko 5.0.1 no longer implements the `ssh-rsa` (SHA-1) host-key algorithm, so a peer that advertises nothing else fails the key exchange with `Incompatible ssh peer (no acceptable host key)` and no credential is ever sent.
+
+Setting the environment variable `SSH_WORKSPACE_LEGACY_SHA1=1` re-registers that single algorithm for the process, appended after every stronger algorithm, so peers that offer SHA-2, ECDSA or Ed25519 keys keep negotiating those. It also restores the SHA-1 signature verification the algorithm needs.
+
+The accepted risk is the weaker host-key signature algorithm; chosen-prefix collisions against SHA-1 are practical for well-resourced attackers. Pinned fingerprint comparison still runs in `Console.verify_host_key`, and inner bastion targets remain outside its scope. Leave the variable unset wherever the peer supports `rsa-sha2-256`/`rsa-sha2-512`; prefer fixing the peer instead.
+
 ## Reporting
 
 Before public publication, configure GitHub private vulnerability reporting for the new repository. Send security reports through that channel. Avoid public issues containing credentials, private hostnames, terminal transcripts or reproduction data from real environments.
