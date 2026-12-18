@@ -1,3 +1,38 @@
+# Transfers: a dead decoder could run the payload as commands — 2026-12-18
+
+Found by writing to a path whose parent directory did not exist, on a real host.
+
+## Verification
+
+- `base64 -d > /tmp/missing-dir/file` fails immediately, so the shell returned to its prompt while
+  the remaining base64 lines were still streamed: those ran as commands, and the closing ^D at an
+  idle prompt is EOF. The session's root shell exited and the target was invalidated.
+- The first fix attempt added a `[ -d ] && [ -w ]` preflight, but it ran before `stty -echo`, so the
+  PTY echoed the command and the scanner matched the literal `tag:ok` inside its own command text.
+  The write proceeded and the shell was logged out a second time.
+- `test_an_echoed_command_*` reproduces a PTY echo in the fake channel; the marker invariant test
+  fails against the old command builders (mutation-checked). `python -m unittest discover` ran 126
+  tests.
+
+## Concrete changes
+
+- The preflight checks the destination directory, its writability, and that `base64` (and `tar` for
+  a directory) actually exist before any byte is streamed.
+- Every marker travels as a `printf` argument, never inside the format string, so no command text
+  contains a literal `tag:ok`; the scanners are anchored to whole lines as a second barrier.
+- An empty remote checksum is an error: a write that never landed no longer returns a
+  success-shaped result.
+- `ssh_upload` accepts a directory: it is packed to tar.gz locally and extracted with
+  `tar -xzf -` into `remote_path`, confirmed by the extracted entry count.
+
+## Limits
+
+The preflight covers the destinations and tools observed here. A decoder that starts and then dies
+mid-stream still leaves the tail of the payload on the command line, because a PTY has no channel to
+close the way a real pipe does.
+
+-----
+
 # Console redraw stalled job dispatch — 2026-12-18
 
 Found by using the shipped tools against a real host: after one command that printed 200 KB, every

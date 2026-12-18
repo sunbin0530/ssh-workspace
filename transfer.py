@@ -11,10 +11,13 @@ Nothing here reads credentials or mutates session state beyond the PTY.
 """
 import base64
 import hashlib
+import io
+import posixpath
 import re
 from pathlib import Path
 import secrets
 import shlex
+import tarfile
 import time
 
 CHUNK = 3000
@@ -38,23 +41,57 @@ TEMPLATE_SUFFIXES = ('example', 'sample', 'template', 'dist')
 
 
 def check_local(path):
-    """Validate a local upload source before its bytes are read."""
+    """Validate a local upload source before its bytes are read.
+
+    A directory is accepted and tarred for the remote side, which is what the README already
+    promises for a skill directory.
+    """
     if not isinstance(path, str) or not path.strip():
         raise ValueError('local_path is required')
-    file = Path(path).expanduser()
-    if not file.is_file():
-        raise ValueError('local_path is not a readable file')
-    if file.name in SENSITIVE_NAMES or file.name.startswith('.env'):
-        raise ValueError('Refusing to upload credential files')
-    if any(part in SENSITIVE_DIRS for part in file.parts[:-1]):
+    source = Path(path).expanduser()
+    if not (source.is_file() or source.is_dir()):
+        raise ValueError('local_path is not a readable file or directory')
+    if source.is_file():
+        _refuse_credential_name(source.name)
+        if any(part in SENSITIVE_DIRS for part in source.parts[:-1]):
+            raise ValueError('Refusing to upload files from credential directories')
+        try:
+            size = source.stat().st_size
+        except OSError:
+            raise ValueError('local_path is not readable') from None
+        if size > MAX_BYTES:
+            raise ValueError('File exceeds the %d byte upload limit' % MAX_BYTES)
+        return source
+    if any(part in SENSITIVE_DIRS for part in source.parts):
         raise ValueError('Refusing to upload files from credential directories')
-    try:
-        size = file.stat().st_size
-    except OSError:
-        raise ValueError('local_path is not readable') from None
-    if size > MAX_BYTES:
-        raise ValueError('File exceeds the %d byte upload limit' % MAX_BYTES)
-    return file
+    total = 0
+    for child in source.rglob('*'):
+        if not child.is_file():
+            continue
+        _refuse_credential_name(child.name)
+        if any(part in SENSITIVE_DIRS for part in child.relative_to(source).parts[:-1]):
+            raise ValueError('Refusing to upload files from credential directories')
+        try:
+            total += child.stat().st_size
+        except OSError:
+            raise ValueError('directory entry is not readable: %s' % child.name) from None
+        if total > MAX_BYTES:
+            raise ValueError('Directory exceeds the %d byte upload limit' % MAX_BYTES)
+    return source
+
+
+def _refuse_credential_name(name):
+    if name in SENSITIVE_NAMES or (name.startswith('.env') and name[len('.env'):].lstrip('.') not in TEMPLATE_SUFFIXES):
+        raise ValueError('Refusing to upload credential files')
+
+
+def tar_directory(source):
+    """Pack a directory into deterministic gzip bytes for the remote `tar -xzf -` decoder."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+        for child in sorted(source.rglob('*')):
+            archive.add(child, arcname=str(child.relative_to(source)), recursive=False)
+    return buffer.getvalue()
 
 
 def split(data, chunk=CHUNK):
@@ -69,10 +106,78 @@ def decoder_command(remote_path):
     return 'base64 -d > ' + shlex.quote(remote_path) + '\n'
 
 
+def extract_command(remote_path):
+    """Decode into `tar -xzf -` rooted at remote_path, which must already exist."""
+    return 'base64 -d | tar -xzf - -C ' + shlex.quote(remote_path) + '\n'
+
+
+def entry_count_command(remote_path, tag):
+    """Report how many top-level entries the extraction directory holds."""
+    # The tag is a printf argument, so the command text itself never contains `tag:<digits>`.
+    return ('printf "\\n%s:%s\\n" ' + shlex.quote(tag) + ' "$(ls -A ' + shlex.quote(remote_path)
+            + ' 2>/dev/null | wc -l)"\n')
+
+
 def verify_command(remote_path, tag):
     # cut -c1-32 keeps only the digest; md5sum pads the filename with two spaces.
-    return ('printf "\\n' + tag + ':%s\\n" "$(md5sum ' + shlex.quote(remote_path)
+    # The tag is an argument, not part of the format string, so an echo cannot match it.
+    return ('printf "\\n%s:%s\\n" ' + shlex.quote(tag) + ' "$(md5sum ' + shlex.quote(remote_path)
             + ' 2>/dev/null | cut -c1-32)"\n')
+
+
+def directory_check_command(remote_path, tag, need_tar=False):
+    """Ask the shell whether the destination is writable before any payload is sent.
+
+    A failed redirect returns the shell to its prompt, and the remaining base64 lines then run as
+    commands while the closing ^D acts as EOF and logs the user out. Checking first is what keeps a
+    bad path a plain error. The decoder itself must exist for the same reason: a missing `base64`
+    would leave the payload on the command line too.
+
+    The tag travels as a printf argument, never inside the format string: this runs before echo is
+    turned off, so the PTY echoes the whole command back and a literal `tag:ok` in it would match
+    the answer we are waiting for.
+    """
+    folder = posixpath.dirname(remote_path) or '.'
+    quoted = shlex.quote(folder)
+    tools = ' && command -v base64 >/dev/null 2>&1'
+    if need_tar:
+        tools += ' && command -v tar >/dev/null 2>&1'
+    return ("if [ -d %s ] && [ -w %s ]%s; then printf '\\n%%s:ok\\n' %s; "
+            "else printf '\\n%%s:no\\n' %s; fi\n"
+            % (quoted, quoted, tools, shlex.quote(tag), shlex.quote(tag)))
+
+
+def await_verdict(console, tag, cursor, timeout=10):
+    """Wait for one `tag:ok` or `tag:no` marker from the directory check."""
+    return _await_pattern(console, re.compile(r'^' + re.escape(tag) + r':(ok|no)$', re.M),
+                          cursor, timeout)
+
+
+def await_count(console, tag, cursor, timeout=10):
+    """Wait for one `tag:<count>` marker and return the number, or None."""
+    value = _await_pattern(console, re.compile(r'^' + re.escape(tag) + r':(\d+)$', re.M),
+                           cursor, timeout)
+    return None if value is None else int(value)
+
+
+def _await_pattern(console, pattern, cursor, timeout):
+    """Scan the terminal for one marker, returning its captured group or None on timeout."""
+    deadline = time.monotonic() + timeout
+    seen = ''
+    while time.monotonic() < deadline:
+        if console.stop.is_set():
+            raise RuntimeError('Connection cancelled')
+        cursor, data, reset = console.terminal.since(cursor)
+        if reset:
+            seen = ''
+        if data:
+            seen = (seen + ANSI.sub('', data.decode('utf-8', 'replace')).replace('\r', ''))[-8192:]
+            matches = list(pattern.finditer(seen))
+            if matches:
+                # The newest marker wins: the PTY may echo the command before the real answer.
+                return matches[-1].group(1)
+        time.sleep(.05)
+    return None
 
 
 def check_remote_path(remote_path):
@@ -114,7 +219,7 @@ def check_content_target(remote_path):
     return remote_path
 
 
-def upload(console, data, remote_path, timeout=300, chunk=CHUNK, pause=0.001):
+def upload(console, data, remote_path, timeout=300, chunk=CHUNK, pause=0.001, extract=False):
     """Write bytes to remote_path and verify them, returning a result dict."""
     check_remote_path(remote_path)
     if len(data) > MAX_BYTES:
@@ -123,6 +228,16 @@ def upload(console, data, remote_path, timeout=300, chunk=CHUNK, pause=0.001):
     tag = TAG_PREFIX + secrets.token_hex(8)
     parts = split(data, chunk)
     cursor = console.terminal.since(0)[0]
+    check_tag = TAG_PREFIX + 'CHK' + secrets.token_hex(6)
+    with console.send_lock:
+        channel = console.channel
+        if channel is None or channel.closed:
+            raise RuntimeError('Target Shell is no longer available')
+        channel.sendall(directory_check_command(remote_path, check_tag, need_tar=extract).encode('utf-8'))
+    verdict = await_verdict(console, check_tag, cursor)
+    if verdict != 'ok':
+        raise ValueError('Cannot write %s: its parent directory is missing or not writable, '
+                         'or the remote %s is unavailable' % (remote_path, 'tar' if extract else 'base64'))
     try:
         with console.send_lock:
             channel = console.channel
@@ -130,7 +245,8 @@ def upload(console, data, remote_path, timeout=300, chunk=CHUNK, pause=0.001):
                 raise RuntimeError('Target Shell is no longer available')
             channel.sendall(b'stty -echo 2>/dev/null\n')
             time.sleep(.2)
-            channel.sendall(decoder_command(remote_path).encode('utf-8'))
+            channel.sendall((extract_command(remote_path) if extract else
+                             decoder_command(remote_path)).encode('utf-8'))
             time.sleep(.2)
             for part in parts:
                 if console.stop.is_set():
@@ -142,18 +258,35 @@ def upload(console, data, remote_path, timeout=300, chunk=CHUNK, pause=0.001):
             # line and means EOF rather than flush.
             channel.sendall(b'\x04')
             time.sleep(.2)
-            channel.sendall(verify_command(remote_path, tag).encode('utf-8'))
+            if extract:
+                # An extracted directory has no single checksum, so it is confirmed by listing it.
+                channel.sendall(entry_count_command(remote_path, tag).encode('utf-8'))
+            else:
+                channel.sendall(verify_command(remote_path, tag).encode('utf-8'))
+        if extract:
+            entries = await_count(console, tag, cursor, timeout)
+            if not entries:
+                raise ValueError('Extraction produced nothing under %s; check the archive and the '
+                                 'remote tar' % remote_path)
+            return {'bytes': len(data), 'md5': digest, 'entries': entries, 'extracted': True}
         remote = await_checksum(console, tag, cursor, timeout)
     finally:
         restore_echo(console)
     if remote and remote != digest:
         raise ValueError('Remote checksum %s does not match the local %s' % (remote, digest))
+    if not remote:
+        # An empty checksum means md5sum produced nothing, which only happens when the file is not
+        # there: usually a missing parent directory. Returning `verified: false` here let a failed
+        # write look like a normal result, so it fails loudly instead.
+        raise ValueError('The remote checksum was empty: remote_path was not written. '
+                         'Check that its parent directory exists.')
     return {'bytes': len(data), 'md5': digest, 'remote_md5': remote or None,
             'verified': remote == digest}
 
 
 def await_checksum(console, tag, cursor, timeout):
-    pattern = re.compile(re.escape(tag) + r':([0-9a-f]{0,32})')
+    # Anchored to a whole line: the PTY echoes the command, and the marker must be the remote answer.
+    pattern = re.compile(r'^' + re.escape(tag) + r':([0-9a-f]{0,32})$', re.M)
     deadline = time.monotonic() + timeout
     seen = ''
     while time.monotonic() < deadline:

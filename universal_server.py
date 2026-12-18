@@ -857,9 +857,10 @@ def build_server(manager):
         """Upload one local file into the confirmed remote Shell over the existing SSH channel.
 
         Use this when content cannot travel through ssh_submit's single-line command
-        argument, for example a skill directory, script or tarball. Bytes travel as
-        base64 through the PTY, so the parent directory of remote_path must already
-        exist and an interrupted upload leaves a partial file that must be re-sent.
+        argument, for example a script or tarball. A directory is packed into a tar.gz here
+        and extracted into remote_path, which must already exist. Bytes travel as base64
+        through the PTY; a missing or unwritable destination is refused before anything is
+        sent, and an interrupted upload leaves a partial result that must be re-sent.
         The Agent reads local_path itself, so only send files the user agreed to
         transfer. Verify the host with ssh_verify_host first.
         """
@@ -867,19 +868,20 @@ def build_server(manager):
             console = manager.get(session_id)
             key = next(key for key, value in manager.sessions.items() if value is console)
             require_transfer_target(console)
-            file = transfer.check_local(local_path)
+            source = transfer.check_local(local_path)
             try:
-                data = file.read_bytes()
+                data = transfer.tar_directory(source) if source.is_dir() else source.read_bytes()
             except OSError:
                 raise ValueError('local_path could not be read') from None
-            console.transfer = {'local_path': str(file), 'remote_path': remote_path}
+            console.transfer = {'local_path': str(source), 'remote_path': remote_path}
         try:
-            result = transfer.upload(console, data, remote_path)
+            result = transfer.upload(console, data, remote_path, extract=source.is_dir())
         finally:
             with manager.lock:
                 console.transfer = None
         manager.mark_session_used(console)
-        return {'session_id': key, 'local_path': str(file), 'remote_path': remote_path, **result}
+        return {'session_id': key, 'local_path': str(source), 'remote_path': remote_path,
+                'kind': 'directory' if source.is_dir() else 'file', **result}
 
     @server.tool()
     def ssh_write(remote_path: str, content: str, session_id: str | None = None) -> dict:
